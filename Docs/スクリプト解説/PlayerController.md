@@ -3,12 +3,12 @@
 - ファイル：`Assets/EraserRecon/Scripts/Player/PlayerController.cs`
 - 役割：プレイヤーの入力（移動・ダッシュ・忍び足・しゃがみ）を読み、「今どの移動方法か（MoveMode）」を決めて、スタミナを増減させ（0で疲労状態）、CharacterControllerで実際に動かす（重力・接地維持も含む）。その結果をAnimator（`PlayerAnimator.controller`）へ送り、見た目のアニメーションと連動させる。
 - 依存するもの：
-  - `CharacterController`（同じGameObjectに必要。Player：Height 1.8／Radius 0.3／Center (0, 0.9, 0)）
+  - `CharacterController`（同じGameObjectに必要。立ち：Height 1.8／しゃがみ：Height 1.2／Radius 0.3。Centerは`ApplyCrouchHeight()`が高さの半分で毎フレーム計算）
   - `Animator`（同じGameObjectに必要。Controllerは `Assets/EraserRecon/Animations/Player/PlayerAnimator.controller`、**Apply Root Motionはオフ**）
   - Animatorのパラメータ：`Speed`(Float)／`MoveX`(Float)／`MoveY`(Float)／`MotionSpeed`(Float)／`IsSprinting`(Bool)／`IsCrouching`(Bool)。名前は完全一致が必要
-  - Animatorのステート：Idle／Walk（Speed倍率＝MotionSpeed）／Run（Speed倍率＝MotionSpeed）
+  - Animatorのステート：Idle／Walk／Run／CrouchIdle／CrouchDown／CrouchUp／CrouchMove（Speed倍率＝MotionSpeed）
   - Input Actions（`Assets/InputSystem_Actions.inputactions` から自動生成される `InputSystem_Actions` クラス）の `Player` マップ：`Move`(Vector2)／`Sprint`／`Sneak`／`Crouch`
-- 最終更新：2026-10-16（スタミナ・疲労状態を追加：セット⑫）／2026-10-15（ダッシュ機能の完成に合わせて全面書き直し。解説を①〜⑥の形式に変更）
+- 最終更新：2026-11-22（しゃがみの仕上げ：高さ変更・天井チェック・ダッシュ押しっぱなしで自動的に立って走る仕様・コメント全行追記＝ロードマップ1-1対応。セット⑤⑦を書き直し、セット⑬を追加）／2026-10-16（スタミナ・疲労状態を追加：セット⑫）／2026-10-15（ダッシュ機能の完成に合わせて全面書き直し。解説を①〜⑥の形式に変更）
 
 ### この資料の読み方（各セット共通の①〜⑥）
 ① 重要な部品（読み方つき）とその意味 → ② その1行の最終的な意味 → ③ まとまり全体での意味 → ④ どこと繋がっているか → ⑤ **どういう仕様・動作にしたいときに使うか** → ⑥ **起きやすいバグと、調整する場所**
@@ -29,9 +29,9 @@ public class PlayerController : MonoBehaviour
     public enum SprintStyle {  Hold, Toggle }
 
     [Header("移動速度 (m/秒)")]
-    [SerializeField] private float sneakSpeed = 0.8f;   //忍び足
-    [SerializeField] private float walkSpeed = 1.3f;    //通常歩行
-    [SerializeField] private float sprintSpeed = 3.8f;  //ダッシュ
+    [SerializeField] private float sneakSpeed = 1.2f;   //忍び足
+    [SerializeField] private float walkSpeed = 2.4f;    //通常歩行
+    [SerializeField] private float sprintSpeed = 4.0f;  //ダッシュ
     [SerializeField] private float backwardSpeedMultiplier = 0.7f;  //真後ろに進むときの速さの倍率
 
     [Header("ダッシュ")]
@@ -69,6 +69,11 @@ public class PlayerController : MonoBehaviour
     public float Stamina => stamina;
     public bool IsExhausted => isExhausted;
 
+    [Header("しゃがみ")]
+    [SerializeField] private float standHeight = 1.8f;          //立っているときの体の高さ
+    [SerializeField] private float crouchHeight = 1.2f;         //しゃがんでいるときの体の高さ
+    [SerializeField] private LayerMask ceilingLayers = ~0;      //天井チェックでぶつかる物のレイヤー(~0 = 全部)
+
     // 入力から、今どの移動方法か決める
     private MoveMode DecideMoveMode(Vector2 input)
     {
@@ -81,11 +86,20 @@ public class PlayerController : MonoBehaviour
             return MoveMode.Idle;
         }
 
-        //②しゃがみ中は必ず忍び足(トグルのダッシュも解除)
+        bool sprintInput = IsSprintInputActive();
+
+        //②しゃがみ中：ダッシュ入力があって立ち上がれるなら立ってダッシュへ、それ以外は忍び足
         if (isCrouching)
         {
-            sprintToggled = false;
-            return MoveMode.Sneak;
+            if(sprintInput && !isExhausted && CanStandUp())
+            {
+                isCrouching = false;        //立ち上がって、下のダッシュの判定へ進む
+            }
+            else
+            {
+                sprintToggled = false;
+                return MoveMode.Sneak;
+            }
         }
 
         //疲労中と同じ速さ(トグルのダッシュも解除)
@@ -103,7 +117,7 @@ public class PlayerController : MonoBehaviour
         }
 
         //④ダッシュ入力中 → ダッシュ(スティックの倒し具合は見ない)
-        if (IsSprintInputActive())
+        if (sprintInput)
         {
             return MoveMode.Sprint;
         }
@@ -141,7 +155,14 @@ public class PlayerController : MonoBehaviour
     {
         if(inputActions.Player.Crouch.WasPressedThisFrame())
         {
-            isCrouching = !isCrouching;
+            if(!isCrouching)
+            {
+                isCrouching = true;         //しゃがむのはいつでもできる
+            }
+            else if(CanStandUp())
+            {
+                isCrouching = false;        //立つのは頭の上に空間があるときだけ
+            }
         }
     }
 
@@ -194,54 +215,85 @@ public class PlayerController : MonoBehaviour
         }
     }
 
+    //頭の上に、立ち上がれるだけの空間があるか(しゃがんだ頭の位置から、立った頭の位置まで弾を飛ばして調べる)
+    private bool CanStandUp()
+    {
+        float radius = controller.radius;
+        Vector3 start = transform.position + Vector3.up * (crouchHeight - radius);
+        float distance = standHeight - crouchHeight;
+        return !Physics.SphereCast(new Ray(start, Vector3.up), radius, distance, ceilingLayers, QueryTriggerInteraction.Ignore);
+    }
+
+    //しゃがみ中かどうかで、CharacterControllerの高さと中心を変える(足元の位置は変えない)
+    private void ApplyCrouchHeight()
+    {
+        float height = isCrouching ? crouchHeight : standHeight;
+        controller.height = height;
+        controller.center = new Vector3(0f, height / 2f, 0f);
+    }
+
     private Vector2 lastAnimInput;          //アニメに送った最後の方向
     private float lastAnimSpeed;            //アニメに送った最後の速さ
     private bool lastAnimSprinting;         //アニメに送った最後のダッシュ中かどうか
     private float holdTimer;                //方向保持バッファの残り時間
 
-    private CharacterController controller;
-    private Animator animator;
-    private InputSystem_Actions inputActions;
+    private CharacterController controller;     //controller：実際にキャラを動かすためのCharacterController本体
+    private Animator animator;                  //animator：アニメーションを再生するためのAnimator本体
+    private InputSystem_Actions inputActions;   //inputActions：入力を読み取るための箱
 
-    private static readonly int SpeedParam = Animator.StringToHash("Speed");
-    private static readonly int MoveXParam = Animator.StringToHash("MoveX");
-    private static readonly int MoveYParam = Animator.StringToHash("MoveY");
-    private static readonly int IsCrouchingParam = Animator.StringToHash("IsCrouching");
-    private static readonly int MotionSpeedParam = Animator.StringToHash("MotionSpeed");
-    private static readonly int IsSprintingParam = Animator.StringToHash("IsSprinting");
+    private static readonly int SpeedParam = Animator.StringToHash("Speed");               //StringToHash：文字列を数値に変換しておき、毎フレームの文字列比較を避けて高速化する
+    private static readonly int MoveXParam = Animator.StringToHash("MoveX");               //MoveXParam：Animatorの"MoveX"パラメータ用のID
+    private static readonly int MoveYParam = Animator.StringToHash("MoveY");               //MoveYParam：Animatorの"MoveY"パラメータ用のID
+    private static readonly int IsCrouchingParam = Animator.StringToHash("IsCrouching");   //IsCrouchingParam：Animatorの"IsCrouching"パラメータ用のID
+    private static readonly int MotionSpeedParam = Animator.StringToHash("MotionSpeed");   //MotionSpeedParam：Animatorの"MotionSpeed"パラメータ用のID
+    private static readonly int IsSprintingParam = Animator.StringToHash("IsSprinting");   //IsSprintingParam：Animatorの"IsSprinting"パラメータ用のID
 
-    [SerializeField] private float gravity = -9.81f;
+    [SerializeField] private float gravity = -9.81f;   //gravity：1秒あたり落下速度がどれだけ増えるか
 
-    private float verticalVelocity;
-    private bool sprintToggled;
+    private float verticalVelocity;   //verticalVelocity：今の上下方向の速度(重力で落ちる速さ)
+    private bool sprintToggled;       //sprintToggled：トグル方式でダッシュがON状態かどうか
 
+    // 一番最初に1回だけ呼ばれる：必要な部品を取得して変数に入れておく
     private void Awake()
     {
-        controller = GetComponent<CharacterController>();
-        animator = GetComponent<Animator>();
-        inputActions = new InputSystem_Actions();
+        controller = GetComponent<CharacterController>();   //GetComponent：同じGameObjectにあるCharacterControllerを取得する
+        animator = GetComponent<Animator>();                //GetComponent：同じGameObjectにあるAnimatorを取得する
+        inputActions = new InputSystem_Actions();           //new：入力を読み取るための箱を作る
     }
 
+    // このスクリプトが有効になったら入力を受け付け始める
     private void OnEnable()
     {
-        inputActions.Player.Enable();
+        inputActions.Player.Enable();   //Enable：入力の読み取りを開始する
     }
 
+    // このスクリプトが無効になったら入力を受け付けるのをやめる
     private void OnDisable()
     {
-        inputActions.Player.Disable();
+        inputActions.Player.Disable();   //Disable：入力の読み取りを止める
     }
 
-    // Update is called once per frame
+    private void Start()
+    {
+       //始まった場所の天井が低くて立てないなら、しゃがんだ状態から始める
+       if(!CanStandUp())
+        {
+            isCrouching = true;
+        }
+       ApplyCrouchHeight();   //始まった時点の高さをCharacterControllerに反映しておく
+    }
+
+    // 毎フレーム、入力を読んでキャラを動かし、アニメに値を送る
     void Update()
     {
-        Vector2 input = inputActions.Player.Move.ReadValue<Vector2>();
-        ReadCrouchToggle();
-        currentMode = DecideMoveMode(input);
+        Vector2 input = inputActions.Player.Move.ReadValue<Vector2>();   //ReadValue：今の移動入力(スティック/WASD)を取り出す
+        ReadCrouchToggle();                      //しゃがむ/立つの切り替え入力を処理する
+        currentMode = DecideMoveMode(input);     //今の入力から、今の移動方法を決めて覚えておく
 
-        UpdateStamina();
+        UpdateStamina();        //今の移動方法に応じてスタミナを増減させる
+        ApplyCrouchHeight();    //しゃがみ中かどうかをCharacterControllerの高さに反映する
 
-        Vector3 moveDirection = (transform.right * input.x + transform.forward * input.y).normalized;
+        Vector3 moveDirection = (transform.right * input.x + transform.forward * input.y).normalized;   //moveDirection：入力をキャラの向き基準の実際の移動方向に変換する
 
         if(controller.isGrounded && verticalVelocity < 0)
         {
@@ -249,52 +301,52 @@ public class PlayerController : MonoBehaviour
         }
         else
         {
-            verticalVelocity += gravity * Time.deltaTime;
+            verticalVelocity += gravity * Time.deltaTime;   //空中にいる間は、重力分だけ下向きの速度を増やしていく
         }
 
         float moveSpeed = GetSpeed(currentMode);    //今の移動速度。アニメにも使うので変数に入れる
-        float backward = Mathf.Clamp01(-input.normalized.y);
-        moveSpeed *= Mathf.Lerp(1f, backwardSpeedMultiplier, backward);
-        Vector3 velocity = moveDirection * moveSpeed;
+        float backward = Mathf.Clamp01(-input.normalized.y);   //backward：真後ろ方向への入力の強さ(0〜1)
+        moveSpeed *= Mathf.Lerp(1f, backwardSpeedMultiplier, backward);   //Lerp：後ろ向きの入力が強いほど、速さを倍率分だけ落とす
+        Vector3 velocity = moveDirection * moveSpeed;   //velocity：実際にその方向へ移動する速度
 
-        velocity.y = verticalVelocity;
+        velocity.y = verticalVelocity;   //上下方向(重力)の速度を合成する
 
-        controller.Move(velocity * Time.deltaTime);
+        controller.Move(velocity * Time.deltaTime);   //Move：このフレーム分、実際にキャラを移動させる
 
         //アニメに送る値:キーを持ち替える一瞬の入力ゼロでIdleがチラつかないように、入力がなくなっても少しの間(directionHoldBuffer秒)は直前の値を送り続ける
         if(input.sqrMagnitude > 0.0001f)
         {
-            lastAnimInput = input;
-            lastAnimSpeed = moveSpeed;
-            lastAnimSprinting = currentMode == MoveMode.Sprint;
-            holdTimer = directionHoldBuffer;
+            lastAnimInput = input;                                       //今の入力をアニメ用に覚えておく
+            lastAnimSpeed = moveSpeed;                                   //今の速さをアニメ用に覚えておく
+            lastAnimSprinting = currentMode == MoveMode.Sprint;          //今ダッシュ中かどうかをアニメ用に覚えておく
+            holdTimer = directionHoldBuffer;                             //バッファの残り時間をリセットする
         }
         else if(holdTimer > 0f)
         {
-            holdTimer -= Time.deltaTime;
+            holdTimer -= Time.deltaTime;   //入力が無くなってからの経過時間分だけバッファを減らす
         }
         else
         {
-            lastAnimSpeed = 0f;
-            lastAnimSprinting = false;
+            lastAnimSpeed = 0f;          //バッファも切れたので、止まっている速さ(0)にする
+            lastAnimSprinting = false;   //ダッシュ中でもなくする
         }
 
         //方向は長さ1にして送る(倒し具合でブレンドが崩れないように)
-        Vector2 animDir = lastAnimInput.normalized;
-        animator.SetFloat(MoveXParam, animDir.x);
-        animator.SetFloat(MoveYParam, animDir.y);
+        Vector2 animDir = lastAnimInput.normalized;        //animDir：方向だけを取り出した(長さ1の)ベクトル
+        animator.SetFloat(MoveXParam, animDir.x);          //SetFloat：Animatorの"MoveX"パラメータに値を送る
+        animator.SetFloat(MoveYParam, animDir.y);          //SetFloat：Animatorの"MoveY"パラメータに値を送る
 
         //速さを送る。止まった/動いたの判定(0.1)に使う
-        animator.SetFloat(SpeedParam, lastAnimSpeed);
+        animator.SetFloat(SpeedParam, lastAnimSpeed);      //SetFloat：Animatorの"Speed"パラメータに値を送る
 
         //ダッシュ中かどうかを送る。Walk⇔Runの切り替えに使う
-        animator.SetBool(IsSprintingParam, lastAnimSprinting);
+        animator.SetBool(IsSprintingParam, lastAnimSprinting);   //SetBool：Animatorの"IsSprinting"パラメータに値を送る
 
         //足の速さを移動の速さに合わせる倍率 = 移動速度 ÷ 基準の速さ(全方向共通なので、どの向きでも足の回転の速さがそろう)
-        float clipSpeed = lastAnimSprinting ? runClipSpeeds : walkClipSpeeds;
-        animator.SetFloat(MotionSpeedParam, lastAnimSpeed > 0f ? lastAnimSpeed / clipSpeed : 1f);
+        float clipSpeed = lastAnimSprinting ? runClipSpeeds : walkClipSpeeds;   //clipSpeed：今の状態(歩き/ダッシュ)に応じた、アニメ本来の速さ
+        animator.SetFloat(MotionSpeedParam, lastAnimSpeed > 0f ? lastAnimSpeed / clipSpeed : 1f);   //SetFloat：Animatorの"MotionSpeed"パラメータに倍率を送る
 
-        animator.SetBool(IsCrouchingParam, isCrouching);
+        animator.SetBool(IsCrouchingParam, isCrouching);   //SetBool：Animatorの"IsCrouching"パラメータに値を送る(しゃがみアニメへの切り替えに使う)
     }
 }
 ```
@@ -472,18 +524,34 @@ private static readonly int MoveXParam = Animator.StringToHash("MoveX");
 
 ---
 
-## セット⑤：移動方法を決める（`DecideMoveMode`）
+## セット⑤：移動方法を決める（`DecideMoveMode`）（2026-11-22改訂：しゃがみ中のダッシュ対応）
 
 ```csharp
 private MoveMode DecideMoveMode(Vector2 input)
 {
     float amount = input.magnitude;
-    if (amount < 0.01f)              { sprintToggled = false; return MoveMode.Idle; }   //①
-    if (isCrouching)                 { sprintToggled = false; return MoveMode.Sneak; }  //②
+    if (amount < 0.01f) { sprintToggled = false; return MoveMode.Idle; }   //①
+
+    bool sprintInput = IsSprintInputActive();
+
+    if (isCrouching)                                                      //②
+    {
+        if (sprintInput && !isExhausted && CanStandUp())
+        {
+            isCrouching = false;   // 立ち上がって、下のダッシュ判定へ進む
+        }
+        else
+        {
+            sprintToggled = false;
+            return MoveMode.Sneak;
+        }
+    }
+
+    if (isExhausted) { sprintToggled = false; return MoveMode.Exhausted; }
     if (inputActions.Player.Sneak.IsPressed()) { sprintToggled = false; return MoveMode.Sneak; } //③
-    if (IsSprintInputActive())       { return MoveMode.Sprint; }                        //④
+    if (sprintInput) { return MoveMode.Sprint; }                          //④
     float threshold = (currentMode == MoveMode.Sneak) ? stickSneakExit : stickSneakEnter;  //⑤
-    if (amount < threshold)          { return MoveMode.Sneak; }
+    if (amount < threshold) { return MoveMode.Sneak; }
     return MoveMode.Walk;
 }
 ```
@@ -494,24 +562,28 @@ private MoveMode DecideMoveMode(Vector2 input)
 - `return（リターン）`：答えを返して、その関数をそこで終わらせる。
 - `条件 ? A : B`（三項演算子／さんこうえんざんし）：条件がtrueならA、falseならB。
 - `threshold（スレッショルド）`：境目の値。
+- `sprintInput（スプリント・インプット）`：このフレームでダッシュ入力があるか（②〜④で2回使うので、先に1回だけ計算して変数に入れておく）。
 
 **② 1行の意味**
 - `if (amount < 0.01f) { … return MoveMode.Idle; }` は「ほとんど倒していないなら、トグルのダッシュも解除して『止まる』に決める」という意味。
+- `if (sprintInput && !isExhausted && CanStandUp()) { isCrouching = false; }` は「しゃがみ中でも、ダッシュ入力があって、疲労しておらず、頭上に空間があるなら、その場で立ち上がって以降の判定(疲労／Ctrl／ダッシュ…)に進む」という意味。3つの条件のどれか1つでも欠けたら、elseで忍び足のまま返す。
 - `float threshold = (currentMode == MoveMode.Sneak) ? stickSneakExit : stickSneakEnter;` は「今が忍び足なら境目を 0.55（抜けにくい）、そうでなければ 0.45（入りにくい）にする」という意味。
 
-**③ まとまりの意味**：**上から順に条件を調べて、最初に当てはまったものに決める**（優先順位）。止まる ＞ しゃがみ ＞ Ctrl ＞ ダッシュ ＞ 倒し具合 ＞ 歩き。ダッシュ入力中は倒し具合を見ないので、L3を押し込んだときに倒し具合がゆるんでも忍び足と誤判定されない。
+**③ まとまりの意味**：**上から順に条件を調べて、最初に当てはまったものに決める**（優先順位）。止まる ＞ しゃがみ(ただしダッシュ入力で立てるなら以降へ) ＞ 疲労 ＞ Ctrl ＞ ダッシュ ＞ 倒し具合 ＞ 歩き。ダッシュ入力中は倒し具合を見ないので、L3を押し込んだときに倒し具合がゆるんでも忍び足と誤判定されない。
 
-**④ つながり**：`Update` の `currentMode = DecideMoveMode(input);` から呼ばれる。結果の `currentMode` は `GetSpeed()`（速さ）と、アニメに送る `lastAnimSprinting`（Walk⇔Run）につながる。`stickSneakEnter／Exit` はInspectorの「コントローラー」欄。
+**④ つながり**：`Update` の `currentMode = DecideMoveMode(input);` から呼ばれる。結果の `currentMode` は `GetSpeed()`（速さ）と、アニメに送る `lastAnimSprinting`（Walk⇔Run）につながる。`stickSneakEnter／Exit` はInspectorの「コントローラー」欄。`CanStandUp()` はセット⑬。
 
 **⑤ どういう仕様のときに使うか**
 - **上から順に `if … return` で決める形**：「いくつかの状態があって、優先順位がある」とき。例：ゾンビAI（死亡 ＞ 怯み ＞ 攻撃 ＞ 追跡 ＞ 徘徊）、武器を使えるか（リロード中 ＞ ダッシュ中 ＞ 構え中）。優先順位を変えたいときは、`if` の順番を入れ替えるだけで済む。
 - **入る境目と抜ける境目をずらす（ヒステリシス）**：「境目付近で状態がチカチカ切り替わるのを防ぎたい」とき。例：スティックの倒し具合、スタミナ切れと回復（0で疲労、30で回復）、ゾンビの感知範囲（入る距離と見失う距離をずらす）。
+- **「普段はA、でも条件がそろえばBに割り込める」**：今回のしゃがみ中ダッシュのように、基本の状態(しゃがみ)の中に、特定条件(ダッシュ入力＋疲労していない＋天井に空間がある)がそろったときだけ別の状態へ抜けられる通路を作る。
 
 **⑥ 起きやすいバグと調整場所**
 
 | こんなバグ | 調整する場所 |
 |---|---|
 | ダッシュボタンを押しているのに忍び足になる | `if` の順番（ダッシュの判定が忍び足の判定より後ろにある）。この機能で一度対策済み |
+| しゃがみ中にダッシュを押しても立たない | `CanStandUp()` が天井ありと判定している（`ceilingLayers`に天井以外(地面など)が含まれていないか）、または `isExhausted` が true |
 | スティックを中間くらいに倒すと、忍び足と歩きがチカチカ切り替わる | `stickSneakEnter`／`stickSneakExit` の差を広げる（例：0.4／0.6） |
 | 少し倒しただけなのに歩きになる／深く倒しても忍び足のまま | `stickSneakEnter`／`Exit` の値そのもの（コントローラーごとに倒し具合の感覚が違うので、実機で調整） |
 | 止まったのにトグルのダッシュが残っていて、次に動いた瞬間から走り出す | 「止まる」の `if` の中の `sprintToggled = false;` が消えていないか |
@@ -570,34 +642,43 @@ private bool IsSprintInputActive()
 
 ---
 
-## セット⑦：しゃがみの切り替え
+## セット⑦：しゃがみの切り替え（2026-11-22改訂：天井チェックを追加）
 
 ```csharp
 private void ReadCrouchToggle()
 {
     if(inputActions.Player.Crouch.WasPressedThisFrame())
     {
-        isCrouching = !isCrouching;
+        if(!isCrouching)
+        {
+            isCrouching = true;         //しゃがむのはいつでもできる
+        }
+        else if(CanStandUp())
+        {
+            isCrouching = false;        //立つのは頭の上に空間があるときだけ
+        }
     }
 }
 ```
 
-**① 部品**：`isCrouching（イズ・クラウチング）`＝「しゃがんでいるか」。`WasPressedThisFrame()` と `!` はセット⑥と同じ。
+**① 部品**：`isCrouching（イズ・クラウチング）`＝「しゃがんでいるか」。`WasPressedThisFrame()` はセット⑥と同じ。`CanStandUp()` はセット⑬。
 
-**② 1行の意味**：`isCrouching = !isCrouching;` は「しゃがみ⇔立ちを反対にする」という意味。
+**② 1行の意味**
+- `if(!isCrouching) { isCrouching = true; }` は「まだ立っているなら、しゃがむのは無条件でOK」という意味。
+- `else if(CanStandUp()) { isCrouching = false; }` は「しゃがんでいる状態からは、頭上に立ち上がれるだけの空間があるときだけ立つ」という意味。
 
-**③ まとまりの意味**：C キー（コントローラーは R3）を押した瞬間に、しゃがむ／立つを切り替える（トグルの型）。
+**③ まとまりの意味**：C キー（コントローラーは R3）を押した瞬間に、しゃがむ／立つを切り替える。以前は単純な`!isCrouching`のトグルだったが、**しゃがむ方向は常に許可、立つ方向だけ天井チェックで制限**する非対称な形に変えた（低い隙間に入った後、天井に頭をぶつけて無理やり立ち上がるのを防ぐため）。
 
-**④ つながり**：`isCrouching` は `DecideMoveMode()` の②（しゃがみ中は必ず忍び足）と、Animator の `IsCrouching` パラメータに送られる。ボタンは Input Actions の Crouch。
+**④ つながり**：`isCrouching` は `DecideMoveMode()` の②（しゃがみ中の忍び足／ダッシュで立つ分岐）と、`ApplyCrouchHeight()`（高さ変更）と、Animator の `IsCrouching` パラメータに送られる。ボタンは Input Actions の Crouch。
 
-**⑤ どういう仕様のときに使うか**：「押すたびに状態が切り替わる」とき全般（しゃがみ、ライトのオン／オフ、地図を開く／閉じる、エイムのトグル）。
+**⑤ どういう仕様のときに使うか**：「片方向だけ条件付きのトグル」にしたいとき全般（しゃがみ＝立つ方向だけ制限、重い扉＝開ける方向だけ力が要る、など）。単純なトグル（`x = !x;`）で済むのは両方向に制限がないときだけ。
 
 **⑥ 起きやすいバグと調整場所**
 
 | こんなバグ | 調整する場所 |
 |---|---|
-| しゃがんでも見た目が変わらない | まだしゃがみのアニメ・高さ変更が未実装（次の機能）。Animator の `IsCrouching` を使う遷移を作る必要がある |
-| 天井の低い場所で立ち上がれてしまう | 未実装。立ち上がる前に頭上に障害物がないかを調べる処理（天井チェック）が必要 |
+| 天井の低い場所でも立ち上がれてしまう | `CanStandUp()`（セット⑬）の`ceilingLayers`に天井のレイヤーが含まれているか確認 |
+| しゃがめない | `if(!isCrouching)`の分岐がちゃんと通っているか（しゃがむ方向は常にtrueのはず） |
 
 ---
 
@@ -894,6 +975,71 @@ UpdateStamina();
 
 ---
 
+## セット⑬：しゃがみの高さ・天井チェック（2026-11-22追加）
+
+```csharp
+[Header("しゃがみ")]
+[SerializeField] private float standHeight = 1.8f;
+[SerializeField] private float crouchHeight = 1.2f;
+[SerializeField] private LayerMask ceilingLayers = ~0;
+
+private bool CanStandUp()
+{
+    float radius = controller.radius;
+    Vector3 start = transform.position + Vector3.up * (crouchHeight - radius);
+    float distance = standHeight - crouchHeight;
+    return !Physics.SphereCast(new Ray(start, Vector3.up), radius, distance, ceilingLayers, QueryTriggerInteraction.Ignore);
+}
+
+private void ApplyCrouchHeight()
+{
+    float height = isCrouching ? crouchHeight : standHeight;
+    controller.height = height;
+    controller.center = new Vector3(0f, height / 2f, 0f);
+}
+
+private void Start()
+{
+   if(!CanStandUp())
+    {
+        isCrouching = true;
+    }
+   ApplyCrouchHeight();
+}
+```
+
+**① 部品**
+- `LayerMask（レイヤーマスク）`：複数のレイヤーをまとめて指定できる型。`~0（チルダ・ゼロ）`＝ビットを全部反転＝「全レイヤー」。
+- `Physics.SphereCast(開始Ray, 半径, 距離, レイヤー, …)（フィジックス・スフィアキャスト）`：指定した半径の球を、ある方向に指定距離だけ飛ばして、何かに当たるか調べる。`Raycast`の「太い版」。
+- `QueryTriggerInteraction.Ignore（クエリ・トリガー・インタラクション・イグノア）`：Trigger（当たり判定はあるがすり抜ける物）を無視して調べる。
+- `controller.radius／height／center（レディウス／ハイト／センター）`：CharacterControllerのカプセルの半径／高さ／中心(ローカル位置)。
+- 変数名：`standHeight（スタンド・ハイト）`＝立ち高さ、`crouchHeight（クラウチ・ハイト）`＝しゃがみ高さ、`ceilingLayers（シーリング・レイヤーズ）`＝天井として扱うレイヤー。
+
+**② 1行の意味**
+- `Vector3 start = transform.position + Vector3.up * (crouchHeight - radius);` は「しゃがんだときの頭のすぐ下あたりから球を飛ばし始める」という意味（カプセルの半径分だけ低くすることで、球が最初から頭の高さギリギリに来るようにしている）。
+- `return !Physics.SphereCast(...)` は「球が何にも当たらなかった(＝立てるだけの空間がある)ときに true を返す」という意味(`!`で結果を反転)。
+- `controller.center = new Vector3(0f, height / 2f, 0f);` は「高さが変わっても、足元(Y=0)の位置は動かさず、カプセルの中心だけ高さの半分の位置に合わせ直す」という意味。
+- `if(!CanStandUp()) { isCrouching = true; }`（`Start`内）は「ゲーム開始時点で、既に天井が低い場所に立っているなら、最初からしゃがんだ状態で始める」という意味。
+
+**③ まとまりの意味**：しゃがみ中かどうかで CharacterController の高さ・中心を切り替え(`ApplyCrouchHeight`)、立ち上がる前には頭上に本当に空間があるかを球を飛ばして確認する(`CanStandUp`)。ゲーム開始時にも同じチェックをして、低い場所でスポーンしても自然にしゃがんだ状態から始まるようにしている。
+
+**④ つながり**：`ApplyCrouchHeight()` は `Update()` で毎フレーム呼ばれる(セット⑨の直前)。`CanStandUp()` は `ReadCrouchToggle()`(セット⑦)と `DecideMoveMode()`(セット⑤)の両方から呼ばれる。`standHeight`／`crouchHeight`／`ceilingLayers` はInspectorの「しゃがみ」欄。
+
+**⑤ どういう仕様のときに使うか**
+- **当たり判定の大きさを状態で変える**：しゃがみ、伏せ、変身、乗り物への搭乗。高さを変えるときは、足元が動かないように`center`も一緒に計算し直す。
+- **`SphereCast`で「その場所に収まるか」を調べる**：立ち上がれるか、乗り物が通れるか、設置物が置けるか。`Raycast`だと点でしか判定できないが、`SphereCast`はキャラの太さ分を考慮できる。
+- **開始時にも同じ条件チェックをかける**：プレイヤーをどこに配置しても壊れないようにしたいとき(今回は低い天井の下にスポーンしても大丈夫なように)。
+
+**⑥ 起きやすいバグと調整場所**
+
+| こんなバグ | 調整する場所 |
+|---|---|
+| 低い隙間に入ったのに、すぐ天井に引っかかって動けない/沈む | `ApplyCrouchHeight()`が`Update`で毎フレーム呼ばれているか。呼び忘れると高さが変わらない |
+| 地面も天井判定に引っかかって、しゃがみっぱなしになる | `ceilingLayers`に地面のレイヤーまで含まれていないか(Inspectorでチェックを外す) |
+| しゃがみ高さを変えたら、頭が地面にめり込む/浮く | `center`の計算(`height / 2f`)は高さの半分が前提。足元を基準にしたいときはこの形を崩さない |
+
+---
+
 ## バグ修正の記録
 
 ### 疲労状態にならない／歩きの回復が速い（2026-10-16）
@@ -942,7 +1088,7 @@ UpdateStamina();
 
 - **足の滑り**：X Bot の歩きクリップは方向ごとに歩幅・リズムがバラバラ（右の横歩きだけ小刻み、斜めだけ大股）。Project Recon では Blend Tree の子クリップごとの Time Scale（後ろ 0.9081／左 0.7187／右 1.3196／斜め 0.5167、走りの後ろ 1.753）で方向をそろえていた。2026-10-15 に試したが、基準の速さの絶対値が決めきれず、元の値に戻した。**8方向がそろったロコモーション素材に差し替えるときに、まとめて調整する**（そのときは MCP で Play 中に実測する）。
 - **スタミナ・疲労状態**：実装済み（2026-10-16、セット⑫）。未実装：呼吸音（ダッシュ開始2〜3秒後に発生、終了後5秒かつスタミナ70で解除）→ 音・感知を作るときに `Stamina`／`IsExhausted`／`CurrentMode` を読んで作る。スタミナゲージ（画面右下）→ UI を作るときに `Stamina` を読む。
-- **しゃがみ**：`isCrouching` の切り替えまで実装済み。高さ変更（CharacterController の Height／Center）、天井チェック、Animator（`IsCrouching` を使う遷移）は未実装。
+- **しゃがみ**：実装済み（2026-11-22、セット⑬＋Animator側のCrouchIdle/CrouchDown/CrouchUp/CrouchMove）。スクリプト側の高さ変更・天井チェック・しゃがみ中のダッシュで自動的に立つ仕様まで完了。ロードマップ1-1はこれで解説資料の作成も含めて完了。
 - **ダッシュ中の制限**：GameSpec「ダッシュ中はナイフのみ使用可能」。武器の実装時に `CurrentMode == MoveMode.Sprint` を読んで判定する。
 - **足音・ゾンビの感知**：`CurrentMode` を読んで音の範囲を決める（`PlayerDetection` 相当を作るとき）。
 - **ボタン配置**：パターン切り替え（バインディンググループ）は設定画面を作るときに追加。今は Sprint に L3 と△の両方が割り当たっている。△は Interact にも入っているので、インタラクト実装時に○へ変更する。
