@@ -55,6 +55,15 @@ public class PlayerController : MonoBehaviour
     [SerializeField] private float crouchHeight = 1.2f;         //しゃがんでいるときの体の高さ
     [SerializeField] private LayerMask ceilingLayers = ~0;      //天井チェックでぶつかる物のレイヤー(~0 = 全部)
 
+    [Header("落下・着地")]
+    [SerializeField] private float rollLandingHeight = 5f;            //この高さ以上落ちたらローリング着地
+    [SerializeField] private float landAnticipationDistance = 0.3f;   //接地よりこれだけ手前で着地アニメを始める
+    [SerializeField] private LayerMask groundLayers = ~0;              //着地予測のRaycastが当たる対象
+
+    private float fallStartY;        //落下し始めた瞬間のY座標
+    private bool isFalling;          //今、本当に落下中かどうか
+    private bool landingTriggered;   //このフォールで、もう着地アニメを始めたか
+
     // 入力から、今どの移動方法か決める
     private MoveMode DecideMoveMode(Vector2 input)
     {
@@ -229,6 +238,12 @@ public class PlayerController : MonoBehaviour
     private static readonly int MotionSpeedParam = Animator.StringToHash("MotionSpeed");   //MotionSpeedParam：Animatorの"MotionSpeed"パラメータ用のID
     private static readonly int IsSprintingParam = Animator.StringToHash("IsSprinting");   //IsSprintingParam：Animatorの"IsSprinting"パラメータ用のID
 
+    private static readonly int IsFallingParam = Animator.StringToHash("IsFalling");   //IsFallingParam：Animatorの"IsFalling"パラメータ用のID
+    private static readonly int LandSoftParam = Animator.StringToHash("LandSoft");     //LandSoftParam：Animatorの"LandSoft"パラメータ用のID
+    private static readonly int LandRollParam = Animator.StringToHash("LandRoll");     //LandRollParam：Animatorの"LandRoll"パラメータ用のID
+
+
+
     [SerializeField] private float gravity = -9.81f;   //gravity：1秒あたり落下速度がどれだけ増えるか
 
     private float verticalVelocity;   //verticalVelocity：今の上下方向の速度(重力で落ちる速さ)
@@ -286,6 +301,8 @@ public class PlayerController : MonoBehaviour
             verticalVelocity += gravity * Time.deltaTime;   //空中にいる間は、重力分だけ下向きの速度を増やしていく
         }
 
+        UpdateFallStart();
+
         float moveSpeed = GetSpeed(currentMode);    //今の移動速度。アニメにも使うので変数に入れる
         float backward = Mathf.Clamp01(-input.normalized.y);   //backward：真後ろ方向への入力の強さ(0〜1)
         moveSpeed *= Mathf.Lerp(1f, backwardSpeedMultiplier, backward);   //Lerp：後ろ向きの入力が強いほど、速さを倍率分だけ落とす
@@ -329,5 +346,42 @@ public class PlayerController : MonoBehaviour
         animator.SetFloat(MotionSpeedParam, lastAnimSpeed > 0f ? lastAnimSpeed / clipSpeed : 1f);   //SetFloat：Animatorの"MotionSpeed"パラメータに倍率を送る
 
         animator.SetBool(IsCrouchingParam, isCrouching);   //SetBool：Animatorの"IsCrouching"パラメータに値を送る(しゃがみアニメへの切り替えに使う)
+    }
+
+    //落下開始・着地予測・着地判定をまとめて処理する
+    private void UpdateFallStart()
+    {
+        bool grounded = controller.isGrounded;   //grounded：今のフレームで地面に接地しているか
+
+        //地面から離れて、下向きの速度が出始めた瞬間 = 落下開始
+        if(!isFalling && !grounded && verticalVelocity < -0.1f)
+        {
+            isFalling = true;              //落下中フラグを立てる
+            landingTriggered = false;      //今回の落下ではまだ着地アニメを始めていない
+            fallStartY = transform.position.y;   //この高さを「落下の基準」として覚えておく
+        }
+
+        //落下中で、まだ着地アニメを始めていなければ、足元から下にRaycastして地面との距離を調べる
+        if(isFalling && !landingTriggered)
+        {
+            Vector3 origin = transform.position + Vector3.up * 0.1f;   //origin：Raycastの開始位置(足元より少し上)
+            if(Physics.Raycast(origin, Vector3.down, out RaycastHit hit,
+               landAnticipationDistance + 0.1f, groundLayers, QueryTriggerInteraction.Ignore))   //Raycast：下向きに弾を飛ばして地面が近いか調べる
+            {
+                landingTriggered = true;   //着地アニメを始めたことを記録(1回だけ送るため)
+                float fallDistance = fallStartY - hit.point.y;   //fallDistance：落ち始めてからの高さの差
+
+                bool rollLanding = fallDistance >= rollLandingHeight;   //rollLanding：ローリング着地にするかどうか
+                animator.SetTrigger(rollLanding ? LandRollParam : LandSoftParam);   //SetTrigger：高さに応じてどちらかの着地アニメトリガーを送る
+            }
+        }
+
+        //実際に地面に足が着いたら、落下状態を終える
+        if(isFalling && grounded)
+        {
+            isFalling = false;
+        }
+
+        animator.SetBool(IsFallingParam, isFalling);   //SetBool：Animatorの"IsFalling"パラメータに今の落下中かどうかを送る
     }
 }
