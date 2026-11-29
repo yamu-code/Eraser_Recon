@@ -16,7 +16,7 @@ public class CameraHeightLimit : CinemachineExtension
         // Bodyステージ(位置を決める段階)が終わった直後以外は何もしない
         if(stage != CinemachineCore.Stage.Body) return;   //return：ここで関数を抜けて、以降の処理をしない
 
-        float maxY = headTop.position.y;   //maxY：上限の高さ(頭のてっぺんのワールドY座標)
+        float maxY = headTop.position.y;  //maxY：上限の高さ(頭のてっぺんのワールドY座標)
         float currentY = state.RawPosition.y + state.PositionCorrection.y;   //currentY：今Cinemachineが計算したカメラの高さ
 
         // 今の高さが上限を超えていたら、超えた分だけ下に押し戻す

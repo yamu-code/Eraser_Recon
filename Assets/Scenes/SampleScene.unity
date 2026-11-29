@@ -749,7 +749,6 @@ GameObject:
   - component: {fileID: 863706245}
   - component: {fileID: 863706244}
   - component: {fileID: 863706243}
-  - component: {fileID: 863706247}
   - component: {fileID: 863706246}
   m_Layer: 0
   m_Name: CinemachineCamera
@@ -857,19 +856,6 @@ MonoBehaviour:
   playerCollider: {fileID: 1396869442}
   cameraTarget: {fileID: 735223683}
   faceOffsetDistance: 0.3
---- !u!114 &863706247
-MonoBehaviour:
-  m_ObjectHideFlags: 0
-  m_CorrespondingSourceObject: {fileID: 0}
-  m_PrefabInstance: {fileID: 0}
-  m_PrefabAsset: {fileID: 0}
-  m_GameObject: {fileID: 863706241}
-  m_Enabled: 1
-  m_EditorHideFlags: 0
-  m_Script: {fileID: 11500000, guid: 00df2243a09204e14b69707467d879f6, type: 3}
-  m_Name: 
-  m_EditorClassIdentifier: Assembly-CSharp::CameraHeightLimit
-  headTop: {fileID: 1327868807}
 --- !u!1 &1327868806
 GameObject:
   m_ObjectHideFlags: 0
@@ -1157,7 +1143,7 @@ GameObject:
   - component: {fileID: 1509401857}
   - component: {fileID: 1509401856}
   - component: {fileID: 1509401855}
-  m_Layer: 0
+  m_Layer: 3
   m_Name: Ground
   m_TagString: Untagged
   m_Icon: {fileID: 0}
